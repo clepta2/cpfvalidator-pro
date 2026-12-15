@@ -18,7 +18,8 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
-  'Access-Control-Max-Age': '86400'
+  'Access-Control-Max-Age': '86400',
+  'X-Content-Type-Options': 'nosniff'
 };
 
 const ipBuckets = new Map();
@@ -43,6 +44,27 @@ function checkRateLimit(ipOrKey, limit = 60, windowMs = 60000) {
   return { ok: true, remaining: limit - entry.count, resetAt: entry.resetAt };
 }
 
+async function readBodyCapped(request) {
+  const MAX_BODY_BYTES = 16384;
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > MAX_BODY_BYTES) return { tooLarge: true };
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) return { tooLarge: true };
+  if (!text) return { json: null };
+  try {
+    return { json: JSON.parse(text) };
+  } catch (_) {
+    return { invalid: true };
+  }
+}
+
+function jsonError(status, error, extra = {}) {
+  return new Response(JSON.stringify({ ok: false, error, ...extra }), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
+  });
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -63,33 +85,32 @@ export default {
       });
     }
 
+    if (request.url.length > 4096) {
+      return jsonError(414, 'URL excede o limite permitido.');
+    }
+
     let bodyJson = null;
-    if (request.method === 'POST') {
-      try {
-        bodyJson = await request.json();
-      } catch (_) {}
+    const isIpInfoPath = ['/api/meu-ip', '/api/ip', '/api/whoami', '/api/user-agent', '/api/browser', '/api/detectar-cliente'].includes(path);
+    if (request.method === 'POST' && !isIpInfoPath) {
+      const parsedBody = await readBodyCapped(request);
+      if (parsedBody.tooLarge) return jsonError(413, 'Corpo da requisição excede o limite de 16 KB.');
+      if (parsedBody.invalid) return jsonError(400, 'JSON inválido no corpo da requisição.');
+      bodyJson = parsedBody.json;
     }
 
     // 3. Autenticação & Rate Limiting
     const apiKey = request.headers.get('x-api-key') ||
-                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ||
-                   url.searchParams.get('api_key') ||
-                   url.searchParams.get('key') || '';
+                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') || '';
     const cleanKey = String(apiKey).trim();
-    const isPro = Boolean(
-      cleanKey && (
-        cleanKey.startsWith('cpf_live_') || 
-        cleanKey.startsWith('cpf_pro_') || 
-        cleanKey.startsWith('cpf_master_') || 
-        cleanKey.startsWith('pnt_live_') ||
-        (env && (env.API_KEY === cleanKey || env.PRO_KEY === cleanKey))
-      ) && cleanKey.length >= 16
-    );
+    // Sem chave obrigatória. Chave falsa (inclusive com prefixo conhecido) não eleva:
+    // só eleva se houver secret API_KEY/PRO_KEY configurado e a chave for exatamente igual.
+    const isPro = Boolean(env && cleanKey && ((env.API_KEY && cleanKey === env.API_KEY) || (env.PRO_KEY && cleanKey === env.PRO_KEY)));
     const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('x-real-ip') || '127.0.0.1';
     const maxReqs = isPro ? 300 : 60;
-    const rl = checkRateLimit(isPro ? apiKey : clientIp, maxReqs, 60000);
+    const isExemptPath = ['/health', '/status', '/', '/demo', '/index.html', '/styles.css', '/ponte-suite.css', '/brand/ozpro-mark.svg'].includes(path);
+    const rl = isExemptPath ? { ok: true, remaining: maxReqs, resetAt: Date.now() + 60000 } : checkRateLimit(clientIp, maxReqs, 60000);
 
-    if (!rl.ok && path !== '/health' && path !== '/status' && path !== '/' && path !== '/demo') {
+    if (!rl.ok) {
       return new Response(JSON.stringify({
         ok: false,
         error: 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.',
@@ -129,18 +150,9 @@ export default {
 
     // 4. Healthcheck
     if (path === '/health' || path === '/status') {
-      return new Response(JSON.stringify({
-        ok: true,
-        service: 'CpfValidator Pro API',
-        version: env?.API_VERSION || '1.0.0',
-        cluster: 'Cloudflare Edge Anycast (maputo2.workers.dev)',
-        status: 'online',
-        autenticado: isPro,
-        algoritmo: 'Módulo 11 (RFC Receita Federal)',
-        github: 'https://github.com/clepta2/cpfvalidator-pro'
-      }, null, 2), {
+      return new Response(JSON.stringify({ ok: true, status: 'online' }), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', ...CORS_HEADERS }
       });
     }
 
@@ -201,12 +213,11 @@ export default {
       }
 
       const resultados = lista.map((item) => {
+        if ((typeof item !== 'string' && typeof item !== 'number') || String(item).length > 32) {
+          return { ok: false, valido: false, motivo: 'formato_invalido' };
+        }
         const res = CpfValidatorPro.validarLocal(item);
-        return {
-          cpfInformado: String(item),
-          ok: res.valido,
-          ...res
-        };
+        return res.valido ? { ok: true, valido: true } : { ok: false, valido: false, motivo: res.motivo || 'invalido' };
       });
 
       return new Response(JSON.stringify({
@@ -217,7 +228,7 @@ export default {
         resultados
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
@@ -236,45 +247,41 @@ export default {
         tipo: 'Pessoa Física (Gerado para Homologação)'
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
-    if (path === '/api/validar-cpf' || path === '/api/cpf/validar' || path === '/api/validar' || path.startsWith('/api/cpf/')) {
+    if (path === '/api/validar-cpf' || path === '/api/cpf/validar' || path === '/api/validar') {
       let cpfInput = url.searchParams.get('cpf') || url.searchParams.get('valor') || '';
 
       if (!cpfInput && bodyJson) {
         cpfInput = bodyJson.cpf || bodyJson.valor || '';
       }
 
-      if (!cpfInput && path.startsWith('/api/cpf/')) {
-        cpfInput = path.replace('/api/cpf/', '').split('/')[0];
-      }
-
       if (!cpfInput) {
         return new Response(JSON.stringify({
           ok: false,
           valido: false,
-          error: 'Informe o CPF via parâmetro ?cpf=123.456.789-00 ou no corpo JSON {"cpf": "..."}'
+          error: 'Informe o CPF no corpo JSON {"cpf": "..."} (preferencial, não vai para log de URL).'
         }), {
           status: 400,
           headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
         });
       }
 
+      if ((typeof cpfInput !== 'string' && typeof cpfInput !== 'number') || String(cpfInput).length > 32) {
+        return jsonError(400, 'Formato de CPF inválido.', { valido: false });
+      }
+
       const res = CpfValidatorPro.validarLocal(cpfInput);
-      return new Response(JSON.stringify({
-        ok: res.valido,
-        ...res,
-        plano: isPro ? 'Pro' : 'Gratuito (1 req/s)',
-        edge: 'maputo2.workers.dev',
-        audit: { timestamp: new Date().toISOString() }
-      }, null, 2), {
+      return new Response(JSON.stringify(
+        res.valido ? { ok: true, valido: true } : { ok: false, valido: false, motivo: res.motivo || 'invalido' }
+      ), {
         status: res.valido ? 200 : 422,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           ...CORS_HEADERS,
-          'Cache-Control': 'public, max-age=300'
+          'Cache-Control': 'no-store'
         }
       });
     }
@@ -297,18 +304,27 @@ export default {
     }
 
     if (path === '/api/ie/lote' && request.method === 'POST') {
-      let itens = [];
-      if (bodyJson) {
-        itens = Array.isArray(bodyJson) ? bodyJson : (bodyJson.itens || []);
+      const itens = bodyJson ? (Array.isArray(bodyJson) ? bodyJson : bodyJson.itens) : null;
+      if (!Array.isArray(itens) || itens.length === 0) {
+        return jsonError(400, 'Envie um array não vazio "itens" no corpo JSON.');
       }
-      const resultados = itens.slice(0, 50).map(i => validarIePorEstado(i.uf, i.ie));
+      const maxIeItems = isPro ? 50 : 10;
+      if (itens.length > maxIeItems) {
+        return jsonError(413, `O lote de IE aceita até ${maxIeItems} itens por requisição neste plano.`, { maxItems: maxIeItems });
+      }
+      const resultados = itens.map((i) => {
+        if (!i || typeof i !== 'object' || String(i.ie || '').length > 32 || String(i.uf || '').length > 2) {
+          return { valido: false, motivo: 'formato_invalido' };
+        }
+        return validarIePorEstado(i.uf, i.ie);
+      });
       return new Response(JSON.stringify({
         ok: true,
         totalProcessado: resultados.length,
         resultados
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
@@ -321,6 +337,9 @@ export default {
       valorIe = matchIe[2];
     }
     if ((path.startsWith('/api/ie') || path.startsWith('/api/validar-ie')) && ufIe && valorIe) {
+      if (String(valorIe).length > 32 || String(ufIe).length > 2) {
+        return jsonError(400, 'Formato de IE inválido.', { valido: false });
+      }
       const resIe = validarIePorEstado(ufIe, valorIe);
       return new Response(JSON.stringify({
         ok: resIe.valido,
@@ -338,131 +357,3 @@ export default {
   }
 };
 
-function getHtmlDemo() {
-  return `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CpfValidator Pro — API e SDK na Cloudflare Edge</title>
-  
-  
-  
-  <style>
-    :root {
-      --bg: #090d16;
-      --card: #111827;
-      --accent: #10b981;
-      --text: #f9fafb;
-      --text-muted: #94a3b8;
-      --border: rgba(255,255,255,0.08);
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      padding: 30px 20px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      min-height: 100vh;
-    }
-    .container { max-width: 820px; width: 100%; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 14px;
-      border-radius: 99px;
-      background: rgba(16,185,129,0.12);
-      border: 1px solid rgba(16,185,129,0.3);
-      color: var(--accent);
-      font-size: 12px;
-      font-weight: 700;
-      margin-bottom: 16px;
-    }
-    h1 { font-size: 30px; font-weight: 800; margin-bottom: 8px; letter-spacing: -0.5px; }
-    p.lead { color: var(--text-muted); font-size: 14.5px; margin-bottom: 24px; line-height: 1.6; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-      margin-bottom: 24px;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.4);
-    }
-    .input-row { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
-    input {
-      flex: 1;
-      min-width: 240px;
-      background: #040711;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 16px;
-      color: #fff;
-      font-size: 14px;
-      font-family: 'JetBrains Mono', monospace;
-      outline: none;
-    }
-    input:focus { border-color: var(--accent); }
-    button {
-      background: var(--accent);
-      color: #040711;
-      font-weight: 700;
-      border: none;
-      border-radius: 10px;
-      padding: 12px 24px;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    .output-box {
-      background: #040711;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 13px;
-      color: #38bdf8;
-      max-height: 380px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      line-height: 1.5;
-    }
-    footer { color: var(--text-muted); font-size: 12.5px; margin-top: 20px; text-align: center; }
-    footer a { color: var(--accent); text-decoration: none; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="badge">⚡ Módulo 11 Oficial &bull; Região Fiscal da Receita Federal</div>
-    <h1>CpfValidator Pro — API Oficial</h1>
-    <p class="lead">Validação matemática de CPF na borda Anycast com dedução automática do Estado e Região Fiscal emissora.</p>
-    <div class="card">
-      <div class="input-row">
-        <input type="text" id="cpfInput" placeholder="ex: 529.982.247-25" value="529.982.247-25">
-        <button onclick="validar()">Validar CPF</button>
-      </div>
-      <div class="output-box" id="resultOutput">Clique em "Validar CPF" para testar.</div>
-    </div>
-    <footer>
-      Documentação Técnica &bull; <a href="https://github.com/clepta2/cpfvalidator-pro" target="_blank">GitHub (clepta2/cpfvalidator-pro)</a>
-    </footer>
-  </div>
-  <script>
-    async function validar() {
-      const val = document.getElementById('cpfInput').value.trim();
-      const out = document.getElementById('resultOutput');
-      out.innerText = 'Validando Módulo 11 na borda...';
-      try {
-        const res = await fetch('/api/validar-cpf?cpf=' + encodeURIComponent(val));
-        const data = await res.json();
-        out.innerText = JSON.stringify(data, null, 2);
-      } catch (e) {
-        out.innerText = 'Erro: ' + e.message;
-      }
-    }
-  </script>
-</body>
-</html>`;
-}
