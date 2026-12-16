@@ -3,9 +3,9 @@
  * Cloudflare Worker Anycast para CpfValidator Pro API (maputo2.workers.dev)
  * Validação do Módulo 11 da Receita Federal, dedução de Região Fiscal e LGPD.
  *
- * Rate limiter local por isolate; não define cota diária global. Lotes reduzem chamadas.
+ * Antiabuso sem chave obrigatória: binding RATE_LIMITER 60/min por IP
+ * (aproximado por colo) + bucket local para headers/fallback.
  *
- * @license MIT
  * @see https://github.com/clepta2/cpfvalidator-pro
  */
 
@@ -18,78 +18,131 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
-  'Access-Control-Max-Age': '86400'
+  'Access-Control-Max-Age': '86400',
+  'Access-Control-Expose-Headers': 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Scope, Retry-After',
+  'X-Content-Type-Options': 'nosniff'
 };
 
 const ipBuckets = new Map();
 
-function checkRateLimit(ipOrKey, limit = 60, windowMs = 60000) {
+function checkRateLimit(ipOrKey, limit = 60, windowMs = 60000, custo = 1) {
   const now = Date.now();
   let entry = ipBuckets.get(ipOrKey);
   if (!entry || now > entry.resetAt) {
-    entry = { count: 1, resetAt: now + windowMs };
+    entry = { count: custo, resetAt: now + windowMs };
     ipBuckets.set(ipOrKey, entry);
     if (ipBuckets.size > 10000) {
       for (const [k, v] of ipBuckets) {
         if (now > v.resetAt) ipBuckets.delete(k);
       }
     }
-    return { ok: true, remaining: limit - 1, resetAt: entry.resetAt };
+    return { ok: custo <= limit, remaining: Math.max(0, limit - custo), resetAt: entry.resetAt };
   }
-  entry.count++;
+  entry.count += custo;
   if (entry.count > limit) {
     return { ok: false, remaining: 0, resetAt: entry.resetAt };
   }
-  return { ok: true, remaining: limit - entry.count, resetAt: entry.resetAt };
+  return { ok: true, remaining: Math.max(0, limit - entry.count), resetAt: entry.resetAt };
 }
 
-export default {
+async function readBodyCapped(request) {
+  const MAX_BODY_BYTES = 16384;
+  const declared = Number(request.headers.get('content-length') || 0);
+  if (declared > MAX_BODY_BYTES) return { tooLarge: true };
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) return { tooLarge: true };
+  if (!text) return { json: null };
+  try {
+    return { json: JSON.parse(text) };
+  } catch (_) {
+    return { invalid: true };
+  }
+}
+
+function jsonError(status, error, extra = {}) {
+  return new Response(JSON.stringify({ ok: false, error, ...extra }), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
+  });
+}
+
+
+// Antiabuso 2026-12-15: Rate Limiting binding 60/min por IP (namespace
+// 1002, aproximado por colo, compartilhado entre isolates) como bloqueio
+// autoritativo, key cpf:+IP (health/demo em cpf-health:+IP). Bucket local
+// segue só para Remaining/Reset e fallback se o binding estiver ausente
+// ou falhar (nunca ilimitado). Secret exato (limite 300) não chama o
+// binding de 60. Sem chave obrigatória, sem escrita em KV.
+async function consumirBindingCpf(env, ctx, ip, exempt, custo) {
+  if (!env || !env.RATE_LIMITER || typeof env.RATE_LIMITER.limit !== 'function') {
+    if (ctx) ctx.__scope = 'isolate-fallback';
+    return true;
+  }
+  try {
+    for (let i = 0; i < custo; i++) {
+      const { success } = await env.RATE_LIMITER.limit({ key: (exempt ? 'cpf-health:' : 'cpf:') + ip });
+      if (!success) { if (ctx) ctx.__scope = 'colo'; return false; }
+    }
+    if (ctx) ctx.__scope = 'colo';
+    return true;
+  } catch (_) {
+    if (ctx) ctx.__scope = 'isolate-fallback';
+    return true;
+  }
+}
+
+const workerInner = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/$/, '') || '/';
     const wantsJson = url.searchParams.get('format') === 'json' ||
       (request.headers.get('Accept') && request.headers.get('Accept').includes('application/json'));
 
-    // 1. CORS Preflight
+    // 1. CORS Preflight (não consome cota)
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    // 2. Blindagem HTTP (Apenas GET e POST)
-    if (request.method !== 'GET' && request.method !== 'POST') {
-      return new Response(JSON.stringify({ ok: false, error: 'Método não permitido.' }), {
-        status: 405,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-      });
-    }
-
-    let bodyJson = null;
-    if (request.method === 'POST') {
-      try {
-        bodyJson = await request.json();
-      } catch (_) {}
-    }
-
-    // 3. Autenticação & Rate Limiting
+    // 2. Autenticação opcional & rate limiting (antes do 405: método
+    // indevido também consome cota, como no vivo).
     const apiKey = request.headers.get('x-api-key') ||
-                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') ||
-                   url.searchParams.get('api_key') ||
-                   url.searchParams.get('key') || '';
+                   request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '') || '';
     const cleanKey = String(apiKey).trim();
-    const isPro = Boolean(
-      cleanKey && (
-        cleanKey.startsWith('cpf_live_') || 
-        cleanKey.startsWith('cpf_pro_') || 
-        cleanKey.startsWith('cpf_master_') || 
-        cleanKey.startsWith('pnt_live_') ||
-        (env && (env.API_KEY === cleanKey || env.PRO_KEY === cleanKey))
-      ) && cleanKey.length >= 16
-    );
+    // Sem chave obrigatória. Chave falsa (inclusive com prefixo conhecido) não eleva:
+    // só eleva se houver secret API_KEY/PRO_KEY configurado e a chave for exatamente igual.
+    const isPro = Boolean(env && cleanKey && ((env.API_KEY && cleanKey === env.API_KEY) || (env.PRO_KEY && cleanKey === env.PRO_KEY)));
     const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('x-real-ip') || '127.0.0.1';
     const maxReqs = isPro ? 300 : 60;
-    const rl = checkRateLimit(isPro ? apiKey : clientIp, maxReqs, 60000);
+    const isExemptPath = ['/health', '/status', '/', '/demo', '/index.html', '/styles.css', '/ponte-suite.css', '/brand/ozpro-mark.svg'].includes(path);
+    if (ctx) ctx.__scope = 'isolate-fallback';
+    if (!isPro) {
+      const bindingOk = await consumirBindingCpf(env, ctx, clientIp, isExemptPath, 1);
+      if (!bindingOk) {
+        if (ctx) ctx.__rl = { limit: 60, remaining: 0, resetAt: Date.now() + 60000 };
+        return new Response(JSON.stringify({
+          ok: false,
+          error: 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.',
+          retryAfterSeconds: 60
+        }, null, 2), {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...CORS_HEADERS,
+            'Retry-After': '60',
+            'X-RateLimit-Limit': '60',
+            'X-RateLimit-Remaining': '0',
+            'X-RateLimit-Reset': String(Math.ceil((Date.now() + 60000) / 1000))
+          }
+        });
+      }
+    }
+    const rl = isExemptPath
+      ? checkRateLimit(clientIp + ':health', 60, 60000)
+      : checkRateLimit(clientIp, maxReqs, 60000);
+    if (ctx) ctx.__rl = { limit: isExemptPath ? 60 : maxReqs, remaining: rl.remaining, resetAt: rl.resetAt };
 
-    if (!rl.ok && path !== '/health' && path !== '/status' && path !== '/' && path !== '/demo') {
+    if (!rl.ok) {
       return new Response(JSON.stringify({
         ok: false,
         error: 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.',
@@ -101,9 +154,31 @@ export default {
           ...CORS_HEADERS,
           'Retry-After': String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))),
           'X-RateLimit-Limit': String(maxReqs),
-          'X-RateLimit-Remaining': String(rl.remaining)
+          'X-RateLimit-Remaining': String(rl.remaining),
+          'X-RateLimit-Reset': String(Math.ceil(rl.resetAt / 1000))
         }
       });
+    }
+
+    // 3. Blindagem HTTP (apenas GET e POST)
+    if (request.method !== 'GET' && request.method !== 'POST') {
+      return new Response(JSON.stringify({ ok: false, error: 'Método não permitido.' }), {
+        status: 405,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+      });
+    }
+
+    if (request.url.length > 4096) {
+      return jsonError(414, 'URL excede o limite permitido.');
+    }
+
+    let bodyJson = null;
+    const isIpInfoPath = ['/api/meu-ip', '/api/ip', '/api/whoami', '/api/user-agent', '/api/browser', '/api/detectar-cliente'].includes(path);
+    if (request.method === 'POST' && !isIpInfoPath) {
+      const parsedBody = await readBodyCapped(request);
+      if (parsedBody.tooLarge) return jsonError(413, 'Corpo da requisição excede o limite de 16 KB.');
+      if (parsedBody.invalid) return jsonError(400, 'JSON inválido no corpo da requisição.');
+      bodyJson = parsedBody.json;
     }
 
     // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO (TEMPLATE PONTE API MARKETPLACE) ──
@@ -129,18 +204,9 @@ export default {
 
     // 4. Healthcheck
     if (path === '/health' || path === '/status') {
-      return new Response(JSON.stringify({
-        ok: true,
-        service: 'CpfValidator Pro API',
-        version: env?.API_VERSION || '1.0.0',
-        cluster: 'Cloudflare Edge Anycast (maputo2.workers.dev)',
-        status: 'online',
-        autenticado: isPro,
-        algoritmo: 'Módulo 11 (RFC Receita Federal)',
-        github: 'https://github.com/clepta2/cpfvalidator-pro'
-      }, null, 2), {
+      return new Response(JSON.stringify({ ok: true, status: 'online' }), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', ...CORS_HEADERS }
       });
     }
 
@@ -200,13 +266,22 @@ export default {
         });
       }
 
+      if (lista.length > 1) {
+        const rlLote = checkRateLimit(clientIp, maxReqs, 60000, lista.length - 1);
+        if (ctx) ctx.__rl = { limit: maxReqs, remaining: rlLote.remaining, resetAt: rlLote.resetAt };
+        if (!rlLote.ok) return jsonError(429, 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.', { retryAfterSeconds: Math.max(1, Math.ceil((rlLote.resetAt - Date.now()) / 1000)) });
+        if (!isPro && !(await consumirBindingCpf(env, ctx, clientIp, false, lista.length - 1))) {
+          if (ctx) ctx.__rl = { limit: 60, remaining: 0, resetAt: Date.now() + 60000 };
+          return jsonError(429, 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.', { retryAfterSeconds: 60 });
+        }
+      }
+
       const resultados = lista.map((item) => {
+        if ((typeof item !== 'string' && typeof item !== 'number') || String(item).length > 32) {
+          return { ok: false, valido: false, motivo: 'formato_invalido' };
+        }
         const res = CpfValidatorPro.validarLocal(item);
-        return {
-          cpfInformado: String(item),
-          ok: res.valido,
-          ...res
-        };
+        return res.valido ? { ok: true, valido: true } : { ok: false, valido: false, motivo: res.motivo || 'invalido' };
       });
 
       return new Response(JSON.stringify({
@@ -217,7 +292,7 @@ export default {
         resultados
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
@@ -236,45 +311,41 @@ export default {
         tipo: 'Pessoa Física (Gerado para Homologação)'
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
-    if (path === '/api/validar-cpf' || path === '/api/cpf/validar' || path === '/api/validar' || path.startsWith('/api/cpf/')) {
+    if (path === '/api/validar-cpf' || path === '/api/cpf/validar' || path === '/api/validar') {
       let cpfInput = url.searchParams.get('cpf') || url.searchParams.get('valor') || '';
 
       if (!cpfInput && bodyJson) {
         cpfInput = bodyJson.cpf || bodyJson.valor || '';
       }
 
-      if (!cpfInput && path.startsWith('/api/cpf/')) {
-        cpfInput = path.replace('/api/cpf/', '').split('/')[0];
-      }
-
       if (!cpfInput) {
         return new Response(JSON.stringify({
           ok: false,
           valido: false,
-          error: 'Informe o CPF via parâmetro ?cpf=123.456.789-00 ou no corpo JSON {"cpf": "..."}'
+          error: 'Informe o CPF no corpo JSON {"cpf": "..."} (preferencial, não vai para log de URL).'
         }), {
           status: 400,
           headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
         });
       }
 
+      if ((typeof cpfInput !== 'string' && typeof cpfInput !== 'number') || String(cpfInput).length > 32) {
+        return jsonError(400, 'Formato de CPF inválido.', { valido: false });
+      }
+
       const res = CpfValidatorPro.validarLocal(cpfInput);
-      return new Response(JSON.stringify({
-        ok: res.valido,
-        ...res,
-        plano: isPro ? 'Pro' : 'Gratuito (1 req/s)',
-        edge: 'maputo2.workers.dev',
-        audit: { timestamp: new Date().toISOString() }
-      }, null, 2), {
+      return new Response(JSON.stringify(
+        res.valido ? { ok: true, valido: true } : { ok: false, valido: false, motivo: res.motivo || 'invalido' }
+      ), {
         status: res.valido ? 200 : 422,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           ...CORS_HEADERS,
-          'Cache-Control': 'public, max-age=300'
+          'Cache-Control': 'no-store'
         }
       });
     }
@@ -297,18 +368,36 @@ export default {
     }
 
     if (path === '/api/ie/lote' && request.method === 'POST') {
-      let itens = [];
-      if (bodyJson) {
-        itens = Array.isArray(bodyJson) ? bodyJson : (bodyJson.itens || []);
+      const itens = bodyJson ? (Array.isArray(bodyJson) ? bodyJson : bodyJson.itens) : null;
+      if (!Array.isArray(itens) || itens.length === 0) {
+        return jsonError(400, 'Envie um array não vazio "itens" no corpo JSON.');
       }
-      const resultados = itens.slice(0, 50).map(i => validarIePorEstado(i.uf, i.ie));
+      const maxIeItems = isPro ? 50 : 10;
+      if (itens.length > maxIeItems) {
+        return jsonError(413, `O lote de IE aceita até ${maxIeItems} itens por requisição neste plano.`, { maxItems: maxIeItems });
+      }
+      if (itens.length > 1) {
+        const rlLoteIe = checkRateLimit(clientIp, maxReqs, 60000, itens.length - 1);
+        if (ctx) ctx.__rl = { limit: maxReqs, remaining: rlLoteIe.remaining, resetAt: rlLoteIe.resetAt };
+        if (!rlLoteIe.ok) return jsonError(429, 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.', { retryAfterSeconds: Math.max(1, Math.ceil((rlLoteIe.resetAt - Date.now()) / 1000)) });
+        if (!isPro && !(await consumirBindingCpf(env, ctx, clientIp, false, itens.length - 1))) {
+          if (ctx) ctx.__rl = { limit: 60, remaining: 0, resetAt: Date.now() + 60000 };
+          return jsonError(429, 'Limite temporário de requisições excedido. Aguarde o período indicado em Retry-After.', { retryAfterSeconds: 60 });
+        }
+      }
+      const resultados = itens.map((i) => {
+        if (!i || typeof i !== 'object' || String(i.ie || '').length > 32 || String(i.uf || '').length > 2) {
+          return { valido: false, motivo: 'formato_invalido' };
+        }
+        return validarIePorEstado(i.uf, i.ie);
+      });
       return new Response(JSON.stringify({
         ok: true,
         totalProcessado: resultados.length,
         resultados
       }, null, 2), {
         status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...CORS_HEADERS }
       });
     }
 
@@ -321,6 +410,9 @@ export default {
       valorIe = matchIe[2];
     }
     if ((path.startsWith('/api/ie') || path.startsWith('/api/validar-ie')) && ufIe && valorIe) {
+      if (String(valorIe).length > 32 || String(ufIe).length > 2) {
+        return jsonError(400, 'Formato de IE inválido.', { valido: false });
+      }
       const resIe = validarIePorEstado(ufIe, valorIe);
       return new Response(JSON.stringify({
         ok: resIe.valido,
@@ -338,131 +430,55 @@ export default {
   }
 };
 
-function getHtmlDemo() {
-  return `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>CpfValidator Pro — API e SDK na Cloudflare Edge</title>
-  
-  
-  
-  <style>
-    :root {
-      --bg: #090d16;
-      --card: #111827;
-      --accent: #10b981;
-      --text: #f9fafb;
-      --text-muted: #94a3b8;
-      --border: rgba(255,255,255,0.08);
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: 'Plus Jakarta Sans', sans-serif;
-      padding: 30px 20px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      min-height: 100vh;
-    }
-    .container { max-width: 820px; width: 100%; }
-    .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 14px;
-      border-radius: 99px;
-      background: rgba(16,185,129,0.12);
-      border: 1px solid rgba(16,185,129,0.3);
-      color: var(--accent);
-      font-size: 12px;
-      font-weight: 700;
-      margin-bottom: 16px;
-    }
-    h1 { font-size: 30px; font-weight: 800; margin-bottom: 8px; letter-spacing: -0.5px; }
-    p.lead { color: var(--text-muted); font-size: 14.5px; margin-bottom: 24px; line-height: 1.6; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-      margin-bottom: 24px;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.4);
-    }
-    .input-row { display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
-    input {
-      flex: 1;
-      min-width: 240px;
-      background: #040711;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 12px 16px;
-      color: #fff;
-      font-size: 14px;
-      font-family: 'JetBrains Mono', monospace;
-      outline: none;
-    }
-    input:focus { border-color: var(--accent); }
-    button {
-      background: var(--accent);
-      color: #040711;
-      font-weight: 700;
-      border: none;
-      border-radius: 10px;
-      padding: 12px 24px;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    .output-box {
-      background: #040711;
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 13px;
-      color: #38bdf8;
-      max-height: 380px;
-      overflow-y: auto;
-      white-space: pre-wrap;
-      line-height: 1.5;
-    }
-    footer { color: var(--text-muted); font-size: 12.5px; margin-top: 20px; text-align: center; }
-    footer a { color: var(--accent); text-decoration: none; }
-  </style>
-</head>
-<body>
-  <div class="container">
-    <div class="badge">⚡ Módulo 11 Oficial &bull; Região Fiscal da Receita Federal</div>
-    <h1>CpfValidator Pro — API Oficial</h1>
-    <p class="lead">Validação matemática de CPF na borda Anycast com dedução automática do Estado e Região Fiscal emissora.</p>
-    <div class="card">
-      <div class="input-row">
-        <input type="text" id="cpfInput" placeholder="ex: 529.982.247-25" value="529.982.247-25">
-        <button onclick="validar()">Validar CPF</button>
-      </div>
-      <div class="output-box" id="resultOutput">Clique em "Validar CPF" para testar.</div>
-    </div>
-    <footer>
-      Documentação Técnica &bull; <a href="https://github.com/clepta2/cpfvalidator-pro" target="_blank">GitHub (clepta2/cpfvalidator-pro)</a>
-    </footer>
-  </div>
-  <script>
-    async function validar() {
-      const val = document.getElementById('cpfInput').value.trim();
-      const out = document.getElementById('resultOutput');
-      out.innerText = 'Validando Módulo 11 na borda...';
-      try {
-        const res = await fetch('/api/validar-cpf?cpf=' + encodeURIComponent(val));
-        const data = await res.json();
-        out.innerText = JSON.stringify(data, null, 2);
-      } catch (e) {
-        out.innerText = 'Erro: ' + e.message;
+// X-RateLimit em toda resposta + erro estruturado (como no vivo v23).
+// Erro mantém ok/error/valido (compat) e ganha code estável por status.
+// OPTIONS (preflight) não consome cota: header mostra o limite público.
+const CODIGOS_ERRO = { 400: 'INVALID_INPUT', 404: 'NOT_FOUND', 405: 'METHOD_NOT_ALLOWED', 413: 'PAYLOAD_TOO_LARGE', 414: 'URI_TOO_LONG', 415: 'UNSUPPORTED_MEDIA_TYPE', 422: 'VALIDATION_FAILED', 429: 'RATE_LIMITED', 500: 'INTERNAL_ERROR' };
+
+async function finalizarResposta(request, ctx, res) {
+  const headers = new Headers(res.headers);
+  const rl = ctx && ctx.__rl;
+  if (rl) {
+    headers.set('X-RateLimit-Limit', String(rl.limit));
+    headers.set('X-RateLimit-Remaining', String(Math.max(0, rl.remaining)));
+    headers.set('X-RateLimit-Reset', String(Math.ceil(rl.resetAt / 1000)));
+  } else if (!headers.has('X-RateLimit-Limit')) {
+    headers.set('X-RateLimit-Limit', '60');
+    headers.set('X-RateLimit-Remaining', '60');
+    headers.set('X-RateLimit-Reset', String(Math.ceil((Date.now() + 60000) / 1000)));
+  }
+  headers.set('X-RateLimit-Scope', (ctx && ctx.__scope) || 'isolate-fallback');
+  if (!headers.has('Access-Control-Expose-Headers')) {
+    headers.set('Access-Control-Expose-Headers', 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Scope, Retry-After');
+  }
+  if (res.status === 405 && !headers.has('Allow')) {
+    headers.set('Allow', new URL(request.url).pathname.includes('/lote') ? 'POST, OPTIONS' : 'GET, POST, OPTIONS');
+  }
+  if (res.status >= 400 && !headers.has('Cache-Control')) headers.set('Cache-Control', 'no-store');
+  if (res.status >= 400 && (headers.get('Content-Type') || '').includes('application/json')) {
+    try {
+      const obj = JSON.parse(await res.clone().text());
+      if (obj && obj.ok === false && !obj.code) {
+        obj.code = CODIGOS_ERRO[res.status] || 'ERROR';
+        if (!obj.error && obj.motivo) obj.error = obj.motivo;
+        return new Response(JSON.stringify(obj), { status: res.status, statusText: res.statusText, headers });
       }
-    }
-  </script>
-</body>
-</html>`;
+    } catch (_) {}
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
+
+export default {
+  async fetch(request, env, ctx) {
+    const ctx2 = ctx || {};
+    ctx2.__scope = (env && env.RATE_LIMITER) ? 'colo' : 'isolate-fallback';
+    let res;
+    try {
+      res = await workerInner.fetch(request, env, ctx2);
+    } catch (_) {
+      res = new Response(JSON.stringify({ ok: false, error: 'Erro interno temporário.' }),
+        { status: 500, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } });
+    }
+    return finalizarResposta(request, ctx2, res);
+  }
+};
