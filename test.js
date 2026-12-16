@@ -1,6 +1,10 @@
 import { CpfValidatorPro } from './cpfvalidator-pro.js';
 import worker from './worker.js';
 
+let __falhas = 0;
+const __assertOriginal = console.assert.bind(console);
+console.assert = (cond, ...args) => { if (!cond) { __falhas++; __assertOriginal(false, ...args); } };
+
 console.log('🧪 Testando CpfValidatorPro SDK...');
 
 // 1. Teste de CPF válido
@@ -72,5 +76,52 @@ console.assert(bodyIp.ip.endereco === '177.18.200.45', 'IP deve bater com header
 console.assert(bodyIp.navegador.nome === 'Google Chrome', 'Navegador decodificado como Chrome');
 console.log('✅ Rota /api/meu-ip decodificou IP e Navegador com sucesso');
 
-console.log('\n🎉 Todos os testes passaram com 100% de sucesso!');
 
+
+
+// 7. Antiabuso: 405, chave falsa e binding de rate limit
+console.log('\n--- 7. Antiabuso (405 / chave falsa / binding) ---');
+for (const metodo of ['PUT', 'DELETE', 'PATCH']) {
+  const r = await worker.fetch(new Request('https://api.test/api/validar-cpf', {
+    method: metodo, headers: { 'CF-Connecting-IP': '203.0.113.20' }
+  }), {}, {});
+  console.assert(r.status === 405, `${metodo} deve responder 405`);
+  console.assert((r.headers.get('allow') || '').includes('GET'), `${metodo} deve trazer Allow`);
+  console.assert((r.headers.get('cache-control') || '').includes('no-store'), `${metodo} deve ser no-store`);
+  console.assert(r.headers.get('x-ratelimit-limit') === '60', `${metodo} deve trazer X-RateLimit-Limit 60`);
+}
+console.log('✅ PUT/DELETE/PATCH respondem 405 com Allow, no-store e X-RateLimit');
+
+for (const chave of ['cpf_pro_falsa', 'master_falsa']) {
+  const r = await worker.fetch(new Request('https://api.test/api/validar-cpf?cpf=52998224725', {
+    headers: { 'CF-Connecting-IP': '203.0.113.21', 'x-api-key': chave }
+  }), {}, {});
+  console.assert(r.status === 200 && r.headers.get('x-ratelimit-limit') === '60',
+    `chave falsa ${chave} não deve elevar limite`);
+}
+const loteFalso = await worker.fetch(new Request('https://api.test/api/cpf/lote', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.22', 'Authorization': 'Bearer master_falsa' },
+  body: JSON.stringify({ cpfs: Array(11).fill('52998224725') })
+}), {}, {});
+console.assert(loteFalso.status === 413, 'lote de 11 com chave falsa segue no teto gratuito (413)');
+console.log('✅ Chave falsa não eleva limite nem lote');
+
+// Binding RATE_LIMITER: sucesso vira scope colo; bloqueio vira 429
+let chamadasBinding = 0;
+const envBinding = { RATE_LIMITER: { limit: async () => { chamadasBinding++; return { success: true }; } } };
+const rBinding = await worker.fetch(new Request('https://api.test/api/validar-cpf?cpf=52998224725', {
+  headers: { 'CF-Connecting-IP': '203.0.113.23' }
+}), envBinding, {});
+console.assert(rBinding.status === 200 && rBinding.headers.get('x-ratelimit-scope') === 'colo',
+  'com binding, scope deve ser colo');
+console.assert(chamadasBinding >= 1, 'binding deve ser consultado');
+const envBloqueio = { RATE_LIMITER: { limit: async () => ({ success: false }) } };
+const rBloqueio = await worker.fetch(new Request('https://api.test/api/validar-cpf?cpf=52998224725', {
+  headers: { 'CF-Connecting-IP': '203.0.113.24' }
+}), envBloqueio, {});
+console.assert(rBloqueio.status === 429, 'binding bloqueando deve responder 429');
+console.log('✅ Binding RATE_LIMITER consultado (colo) e bloqueio vira 429');
+
+if (__falhas > 0) { console.error(`❌ ${__falhas} asserção(ões) falharam`); process.exit(1); }
+console.log('\n🎉 Todos os testes passaram com 100% de sucesso!');

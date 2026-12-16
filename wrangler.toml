@@ -1,11 +1,41 @@
+# Equivalente ao Worker vivo atual (cpfvalidator-pro-api) em 2026-12-15.
+# Sem deploy neste lote: nao publicar do repo antes do checklist em
+# docs/sync-consolidado-20261215.md (confirmacao de Workers Builds/CI).
+# Observability/redact declarados aqui: as settings vivas consultadas
+# nao os listavam apos os uploads recentes; publicar do repo os restaura.
 name = "cpfvalidator-pro-api"
 main = "worker.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
+preview_urls = true
+logpush = false
 
 [observability]
 enabled = true
+head_sampling_rate = 1
+redact_query_string = true
 
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+head_sampling_rate = 1
+persist = true
+
+# Bindings vivos: 5 vars plain_text + RATE_LIMITER (ratelimit, namespace
+# 1002, 60/60s). Sem KV/R2/D1/DO/fila/service, sem rota/dominio proprio
+# e sem cron. Sem este binding, publicar do repo perde o teto por colo.
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "1002"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
 [vars]
 SERVICE_NAME = "CpfValidator Pro API"
 ENVIRONMENT = "production"

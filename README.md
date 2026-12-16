@@ -1,105 +1,92 @@
-﻿# 👤 CpfValidator Pro — SDK & Documentação de Integração
+# 👤 CpfValidator Pro
 
-> **Cliente SDK e Documentação Oficial de Integração da API CpfValidator Pro.**  
-> 🔒 **Atenção:** Este repositório destina-se exclusivamente à visualização de documentação técnica e integração do cliente SDK. O serviço de API em nuvem é operado através do nosso **Site de APIs (em breve)**. O acesso aos endpoints na borda requer obrigatoriamente uma **Chave de API (`x-api-key`)** ativa.
+> **Validação de CPF (Módulo 11), Inscrição Estadual das 27 UFs e
+> inspeção de IP/User-Agent, no Cloudflare Workers.**
+> Leitura pública **sem chave obrigatória**, com proteção antiabuso
+> (limite por IP, `405` em escrita indevida e respostas de CPF mínimas,
+> sem eco do número).
 
-[![Status](https://img.shields.io/badge/Status-Cloudflare%20Edge%20API-success.svg)](#)
-[![CI/CD Tests](https://github.com/clepta2/cpfvalidator-pro/actions/workflows/test.yml/badge.svg)](https://github.com/clepta2/cpfvalidator-pro/actions)
-[![Algoritmo](https://img.shields.io/badge/Algoritmo-Módulo%2011%20Oficial-blue.svg)](#)
-[![Autenticação](https://img.shields.io/badge/Autenticação-x--api--key%20Obrigatória-orange.svg)](#)
-[![License: Proprietary](https://img.shields.io/badge/License-Proprietária%20%2F%20Portal%20de%20APIs-red.svg)](LICENSE)
-
----
-
-> 🔒 **Acesso Oficial & Chaves de API**:  
-> O acesso em produção a este microsserviço é disponibilizado e monitorado exclusivamente através do nosso **Site de APIs (em breve no ar)**.  
-> Para obter sua chave de acesso (`x-api-key`), contratar cotas de requisições e testar ao vivo, realize o cadastro em nossa plataforma de APIs.
+[![CI](https://github.com/clepta2/cpfvalidator-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/clepta2/cpfvalidator-pro/actions/workflows/ci.yml)
+[![JavaScript](https://img.shields.io/badge/JavaScript-ES%20Modules-yellow.svg)](#)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-orange.svg)](#)
+[![License: Proprietary](https://img.shields.io/badge/License-Propriet%C3%A1ria-red.svg)](LICENSE)
+[![Version](https://img.shields.io/badge/Version-1.2.0-informational.svg)](package.json)
 
 ---
 
-## ⚡ O que é o CpfValidator Pro?
+## O que é
 
-O **CpfValidator Pro** é uma solução de infraestrutura leve desenvolvida para eliminar entradas inválidas de CPF em:
-- **Sistemas de Checkout & E-commerce**
-- **Plataformas de Onboarding & KYC**
-- **ERPs e Faturamento Fiscal (NFC-e / NF-e)**
-- **Bots de Atendimento WhatsApp**
+Validação para cadastros e formulários: CPF pelo Módulo 11 da Receita
+Federal (com região fiscal), Inscrição Estadual (SINTEGRA/CONFAZ) e
+leitura de IP/navegador da requisição. A validação de CPF também roda
+localmente com o SDK `cpfvalidator-pro.js` deste repositório, sem rede.
 
-A validação pode ser executada **100% localmente no cliente em memória RAM (0ms I/O)** ou através da **API Oficial na nuvem**.
-
----
-
-## 🚀 Como Integrar em seu Projeto
-
-### 1. Instalação
-
-```bash
-npm install cpfvalidator-pro
-```
-
-*(Ou utilize o arquivo `cpfvalidator-pro.js` diretamente no navegador ou Node.js)*.
-
-### 2. Uso Rápido com o SDK (Local em RAM - 0ms de Rede)
+## SDK local (sem rede)
 
 ```javascript
-import { CpfValidatorPro } from 'cpfvalidator-pro';
+import { CpfValidatorPro } from './cpfvalidator-pro.js';
 
-// 1. Validação Instantânea em RAM
 const resultado = CpfValidatorPro.validarLocal('529.982.247-25');
-
 console.log(resultado.valido); // true
 console.log(resultado.regiaoFiscal.descricao); // 'Espírito Santo e Rio de Janeiro'
-console.log(resultado.cpfLimpo); // '52998224725'
 
-// 2. Bloqueio de Dígitos Repetidos Conhecidos
-const fake = CpfValidatorPro.validarLocal('111.111.111-11');
-console.log(fake.valido); // false
-console.log(fake.motivo); // 'Dígitos idênticos repetidos são matematicamente inválidos'
-
-// 3. Gerador de CPF Válido para Testes Automatizados
-const novoCpf = CpfValidatorPro.gerarTeste(8); // 8 = São Paulo
-console.log(novoCpf); // Ex: '118.353.508-28'
+console.log(CpfValidatorPro.validarLocal('111.111.111-11').valido); // false
 ```
 
-### 3. Chamada via Edge API Oficial (Requer x-api-key)
+## API pública (sem chave)
 
-```javascript
-const api = new CpfValidatorPro({
-  apiKey: 'SUA_CHAVE_DO_PORTAL' // Obtenha no Site de APIs
-});
-const res = await api.validar('52998224725');
-console.log(res);
-```
-
-### 4. Exemplos de Chamadas HTTP Diretas (Curl)
+Base URL: **`https://cpfvalidator-pro-api.maputo2.workers.dev`**
 
 ```bash
-# Validação individual (Requer x-api-key)
-curl -X GET "https://cpfvalidator-pro-api.maputo2.workers.dev/api/validar-cpf?cpf=529.982.247-25" \
-  -H "x-api-key: SUA_CHAVE_DO_PORTAL"
+# Validação individual (prefira POST: o CPF não vai para log de URL)
+curl -X POST "https://cpfvalidator-pro-api.maputo2.workers.dev/api/validar-cpf" \
+  -H "Content-Type: application/json" \
+  -d '{"cpf": "52998224725"}'
 
-# Validação em lote (Batch) — até 100 CPFs Pro ou 10 gratuitos
+# Lote: até 10 CPFs por requisição sem chave
 curl -X POST "https://cpfvalidator-pro-api.maputo2.workers.dev/api/cpf/lote" \
   -H "Content-Type: application/json" \
-  -H "x-api-key: SUA_CHAVE_DO_PORTAL" \
-  -d '{"cpfs": ["529.982.247-25", "111.111.111-11", "118.353.508-28"]}'
+  -d '{"cpfs": ["529.982.247-25", "111.111.111-11"]}'
+
+# Inscrição Estadual
+curl "https://cpfvalidator-pro-api.maputo2.workers.dev/api/ie/estados"
+curl "https://cpfvalidator-pro-api.maputo2.workers.dev/api/ie/SP/110042490114"
+
+# Saúde
+curl "https://cpfvalidator-pro-api.maputo2.workers.dev/health"
 ```
 
-O endpoint em lote valida exclusivamente a lista enviada em memória RAM (<2ms) e retorna o status e a região fiscal de cada item, sem truncamento silencioso.
+Pelo SDK, a chamada remota usa o mesmo host por padrão, sem chave:
 
----
+```javascript
+const api = new CpfValidatorPro();
+const res = await api.validar('52998224725');
+```
 
-## 🛡️ Rate Limiting & Proteção de Cotas
+## Rate limiting e antiabuso
 
-- **Plano Gratuito:** até 60 req/min por isolate de borda.
-- **Plano Pro / Enterprise (`x-api-key`):** até 300 req/min.
-- Para alto volume de processamento (onboarding/ERP), utilize a rota de lote (`/api/cpf/lote`) para validar até 100 CPFs por requisição sem estourar limites temporários.
-- O contador em memória do Worker é local por isolate e não representa uma cota diária global centralizada.
+- **Sem chave obrigatória**: 60 requisições/minuto por IP, com binding
+  de rate limiting da Cloudflare (aproximado por colo) e bucket local
+  de fallback. Toda resposta traz `X-RateLimit-Limit/Remaining/Reset`
+  e `X-RateLimit-Scope` (`colo` ou `isolate-fallback`).
+- Lote conta pelo tamanho: até 10 CPFs (ou 10 IEs) por requisição sem
+  chave; acima disso, `413`. Corpo máximo de 16 KB.
+- Chave falsa (inclusive com prefixo conhecido) **não eleva** limite
+  nem lote; só eleva uma chave exatamente igual a um segredo
+  configurado no Worker, se houver.
+- Métodos indevidos (`PUT`/`DELETE`/`PATCH`) respondem `405` com
+  `Allow` e `Cache-Control: no-store`; respostas de CPF são
+  `no-store` e mínimas (`{ ok, valido }`, sem eco do número).
+- Ao exceder o limite, a API responde `429` com `Retry-After`.
 
----
+## Testes
 
-## 📄 Licença
+```bash
+npm test
+```
 
-Distribuído sob termos proprietários. Veja `LICENSE` para mais detalhes.
+## Licença
+
+Distribuído sob termos proprietários. Veja [LICENSE](LICENSE).
 
 Copyright (c) 2026 clepta2
