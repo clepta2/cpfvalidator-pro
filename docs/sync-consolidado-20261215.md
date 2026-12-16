@@ -6,12 +6,11 @@ neste lote, sem merge automático, nenhum segredo neste documento.
 ## Vivo conferido (Cloudflare, só leitura)
 
 - Worker `cpfvalidator-pro-api`
-  (`cpfvalidator-pro-api.maputo2.workers.dev`), versão v23
-  `12b7866a-31fa-47f4-8d59-58770466175c`, deployment
-  `a8e0c1d8-f954-4fdc-865f-8ea9d235a0d2` a 100%.
+  (`cpfvalidator-pro-api.maputo2.workers.dev`), deployment `4d6ee7c9` a 100% (versão `64311884`), incluindo a
+  landing sem marca legada publicada em seguida à primeira conferência.
 - O vivo é um bundle único (sem módulos separados). O `worker.js`
   deste PR é a fonte equivalente reconstruída a partir do branch
-  `sync/vivo-v20` + as mudanças do vivo v21–v23 lidas do bundle:
+  `sync/vivo-v20` + as mudanças recentes do vivo lidas do bundle:
   binding `RATE_LIMITER` 60/min por IP (namespace 1002, key
   `cpf:`+IP, health em `cpf-health:`+IP), custo de lote no binding e
   no bucket local, `X-RateLimit-*`/`X-RateLimit-Scope` em toda
@@ -31,7 +30,8 @@ neste lote, sem merge automático, nenhum segredo neste documento.
 
 ## O que este PR consolida
 
-- `worker.js` fonte equivalente ao vivo v23 + `site-assets.js` vivo.
+- `worker.js` fonte equivalente ao vivo atual + `site-assets.js` vivo
+  (landing sem marca legada, rotas `/suite.css` e `/brand/cpf-mark.svg`).
 - `wrangler.toml` com `[[ratelimits]] RATE_LIMITER` (namespace 1002)
   e observability com `redact_query_string=true` (publicar do repo
   restaura o redact e mantém o teto por colo).
@@ -50,10 +50,8 @@ neste lote, sem merge automático, nenhum segredo neste documento.
   e validar na rota real após publicar (health, validar-cpf, lote
   11 = 413, `PUT` 405). Publicar do repo gera bundle novo a partir
   da fonte; conferir que a landing servida continua a do vivo.
-- Resíduo de marca no vivo/repo: landing ainda se apresenta como
-  "Ponte API Market" (title/sidebar, `ponte.theme`,
-  `/ponte-suite.css`, `/brand/ozpro-mark.svg`). Limpar é rebrand com
-  deploy próprio aprovado; não foi mexido para não divergir do vivo.
+- Assets soltos do repo (`ponte-icons.js`/`ponte-suite.css` se
+  existirem, `styles.css`) não são módulos vivos; limpeza separada.
 - `index.html` solto no repo não é o que o Worker serve (a landing
   vem de `site-assets.js`); decidir remover/atualizar num lote de
   limpeza, sem pressa.

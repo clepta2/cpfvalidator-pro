@@ -12,7 +12,7 @@
 import { CpfValidatorPro } from './cpfvalidator-pro.js';
 import { validarIePorEstado, ESTADOS_IE } from './ievalidator-modulo.js';
 import handleClientInspector from './clientinspector-modulo.js';
-import { STYLES_CSS, HTML_INDEX, OZPRO_MARK_SVG } from './site-assets.js';
+import { STYLES_CSS, HTML_INDEX, CPF_MARK_SVG } from './site-assets.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -113,7 +113,7 @@ const workerInner = {
     const isPro = Boolean(env && cleanKey && ((env.API_KEY && cleanKey === env.API_KEY) || (env.PRO_KEY && cleanKey === env.PRO_KEY)));
     const clientIp = request.headers.get('CF-Connecting-IP') || request.headers.get('x-real-ip') || '127.0.0.1';
     const maxReqs = isPro ? 300 : 60;
-    const isExemptPath = ['/health', '/status', '/', '/demo', '/index.html', '/styles.css', '/ponte-suite.css', '/brand/ozpro-mark.svg'].includes(path);
+    const isExemptPath = ['/health', '/status', '/', '/demo', '/index.html', '/styles.css', '/suite.css', '/brand/cpf-mark.svg'].includes(path);
     if (ctx) ctx.__scope = 'isolate-fallback';
     if (!isPro) {
       const bindingOk = await consumirBindingCpf(env, ctx, clientIp, isExemptPath, 1);
@@ -181,8 +181,8 @@ const workerInner = {
       bodyJson = parsedBody.json;
     }
 
-    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO (TEMPLATE PONTE API MARKETPLACE) ──
-    if (path === '/styles.css' || path === '/ponte-suite.css') {
+    // ── ROTA: ARQUIVOS ESTÁTICOS DO SITE PRÓPRIO ──
+    if (path === '/styles.css' || path === '/suite.css') {
       return new Response(STYLES_CSS, {
         headers: {
           ...CORS_HEADERS,
@@ -192,8 +192,8 @@ const workerInner = {
       });
     }
 
-    if (path === '/brand/ozpro-mark.svg') {
-      return new Response(OZPRO_MARK_SVG, {
+    if (path === '/brand/cpf-mark.svg') {
+      return new Response(CPF_MARK_SVG, {
         headers: {
           ...CORS_HEADERS,
           'Content-Type': 'image/svg+xml; charset=utf-8',
