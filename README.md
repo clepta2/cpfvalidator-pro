@@ -9,7 +9,7 @@
 [![CI](https://github.com/clepta2/cpfvalidator-pro/actions/workflows/ci.yml/badge.svg)](https://github.com/clepta2/cpfvalidator-pro/actions/workflows/ci.yml)
 [![JavaScript](https://img.shields.io/badge/JavaScript-ES%20Modules-yellow.svg)](#)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-orange.svg)](#)
-[![License: Proprietary](https://img.shields.io/badge/License-Propriet%C3%A1ria-red.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-1.2.0-informational.svg)](package.json)
 
 ---
@@ -87,6 +87,6 @@ npm test
 
 ## Licença
 
-Distribuído sob termos proprietários. Veja [LICENSE](LICENSE).
+Distribuído sob a licença [MIT](LICENSE).
 
 Copyright (c) 2026 clepta2
