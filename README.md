@@ -35,25 +35,25 @@ console.log(CpfValidatorPro.validarLocal('111.111.111-11').valido); // false
 
 ## API pública (sem chave)
 
-Base URL: **`https://cpfvalidator-pro-api.maputo2.workers.dev`**
+Base URL: **`https://cpfvalidator-pro-api.lukbras847.workers.dev`**
 
 ```bash
 # Validação individual (prefira POST: o CPF não vai para log de URL)
-curl -X POST "https://cpfvalidator-pro-api.maputo2.workers.dev/api/validar-cpf" \
+curl -X POST "https://cpfvalidator-pro-api.lukbras847.workers.dev/api/validar-cpf" \
   -H "Content-Type: application/json" \
   -d '{"cpf": "52998224725"}'
 
 # Lote: até 10 CPFs por requisição sem chave
-curl -X POST "https://cpfvalidator-pro-api.maputo2.workers.dev/api/cpf/lote" \
+curl -X POST "https://cpfvalidator-pro-api.lukbras847.workers.dev/api/cpf/lote" \
   -H "Content-Type: application/json" \
   -d '{"cpfs": ["529.982.247-25", "111.111.111-11"]}'
 
 # Inscrição Estadual
-curl "https://cpfvalidator-pro-api.maputo2.workers.dev/api/ie/estados"
-curl "https://cpfvalidator-pro-api.maputo2.workers.dev/api/ie/SP/110042490114"
+curl "https://cpfvalidator-pro-api.lukbras847.workers.dev/api/ie/estados"
+curl "https://cpfvalidator-pro-api.lukbras847.workers.dev/api/ie/SP/110042490114"
 
 # Saúde
-curl "https://cpfvalidator-pro-api.maputo2.workers.dev/health"
+curl "https://cpfvalidator-pro-api.lukbras847.workers.dev/health"
 ```
 
 Pelo SDK, a chamada remota usa o mesmo host por padrão, sem chave:
